@@ -81,6 +81,7 @@ def parse_args() -> argparse.Namespace:
         help="JSON assumptions path for STR suitability thresholds and scoring",
     )
     parser.add_argument("--top-n", type=int, default=50, help="Top N rows for STR-suitable-only sheet")
+    parser.add_argument("--no-live-enrichment", action="store_true", help="Score only supplied data; do not contact listing sources.")
     return parser.parse_args()
 
 
@@ -1151,6 +1152,7 @@ def _attach_pool_enrichment_status(
     scored_df: pd.DataFrame,
     queue_df: pd.DataFrame,
     enriched_rows: pd.DataFrame,
+    *, attempted: bool = True,
 ) -> pd.DataFrame:
     if scored_df.empty:
         return scored_df
@@ -1164,11 +1166,11 @@ def _attach_pool_enrichment_status(
     }
 
     result["pool_enrichment_needed"] = result["property_id"].astype(str).map(lambda pid: pid in queue_ids)
-    result["pool_enrichment_attempted"] = result["property_id"].astype(str).map(lambda pid: pid in queue_ids)
+    result["pool_enrichment_attempted"] = result["property_id"].astype(str).map(lambda pid: attempted and pid in queue_ids)
     result["pool_enrichment_result"] = "not_needed"
     needed_mask = result["pool_enrichment_needed"].fillna(False).astype(bool)
     refreshed_mask = result["property_id"].astype(str).map(lambda pid: pid in refreshed_ids)
-    result.loc[needed_mask, "pool_enrichment_result"] = "attempted_no_data"
+    result.loc[needed_mask, "pool_enrichment_result"] = "attempted_no_data" if attempted else "not_attempted"
     verified_mask = result.get("private_pool_verified", pd.Series(False, index=result.index)).fillna(False).astype(bool)
     still_unknown_mask = (
         needed_mask
@@ -1229,7 +1231,12 @@ def _load_coc_scores(df: pd.DataFrame, assumptions: dict[str, Any]) -> pd.DataFr
     ]
     available = [c for c in merge_cols if c in scored.columns]
     scored_small = scored[available].copy()
-    return df.merge(scored_small, on="property_id", how="left", suffixes=("", "_calc"))
+    # IDs are identifiers, not numeric measures. Excel may infer int64 for one side.
+    left = df.copy()
+    left["property_id"] = left["property_id"].astype("string").str.strip()
+    scored_small["property_id"] = scored_small["property_id"].astype("string").str.strip()
+    scored_small = scored_small.dropna(subset=["property_id"]).drop_duplicates("property_id", keep="last")
+    return left.merge(scored_small, on="property_id", how="left", suffixes=("", "_calc"), validate="many_to_one")
 
 
 def _apply_shortlist(df: pd.DataFrame, assumptions: dict[str, Any]) -> pd.DataFrame:
@@ -1465,14 +1472,15 @@ def evaluate_str_fit(df: pd.DataFrame, assumptions: dict[str, Any]) -> pd.DataFr
     queue_df = _build_pool_enrichment_queue(scored_df)
     queue_df_stage1 = queue_df.copy()
     enriched_rows = pd.DataFrame()
-    if assumptions.get("enrichment_workflow", {}).get("enabled", False) and not queue_df.empty:
+    enrichment_enabled = assumptions.get("enrichment_workflow", {}).get("enabled", False)
+    if enrichment_enabled and not queue_df.empty:
         enriched_rows = _fetch_enriched_pool_rows(queue_df, assumptions)
         if not enriched_rows.empty:
             rows = _apply_enrichment_updates(rows, enriched_rows)
             scored_df = _score_dataframe(rows, assumptions)
             queue_df = _build_pool_enrichment_queue(scored_df)
 
-    scored_df = _attach_pool_enrichment_status(scored_df, queue_df_stage1, enriched_rows)
+    scored_df = _attach_pool_enrichment_status(scored_df, queue_df_stage1, enriched_rows, attempted=enrichment_enabled)
 
     scored_df = _load_coc_scores(scored_df, assumptions)
     scored_df = _apply_shortlist(scored_df, assumptions)
@@ -1532,7 +1540,9 @@ def write_scorecard(scored_df: pd.DataFrame, assumptions: dict[str, Any], output
 def main() -> None:
     args = parse_args()
     assumptions = load_assumptions(args.assumptions)
-    df = pd.read_excel(args.input)
+    if args.no_live_enrichment:
+        assumptions.setdefault("enrichment_workflow", {})["enabled"] = False
+    df = pd.read_excel(args.input, dtype={"property_id": "string"})
     scored_df = evaluate_str_fit(df, assumptions)
     write_scorecard(scored_df, assumptions, args.output, args.top_n)
 

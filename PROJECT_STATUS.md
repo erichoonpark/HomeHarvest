@@ -1,6 +1,6 @@
 # HomeHarvest Project Status
 
-Last updated: April 28, 2026
+Last updated: December 30, 2026 (draft recovery review)
 
 ## Purpose
 
@@ -13,6 +13,12 @@ This status file tracks what is complete, what is partially complete, and what r
 - Move items between `Completed`, `In Progress`, and `Left To Do` as work lands.
 - Keep each bullet concrete and verifiable.
 - If a roadmap item is completed, move it to `Completed` and add a brief note of where it was implemented (file, test, or workflow).
+
+## Active incident (draft)
+
+- Last published ingestion was December 3; December 4–29 had 26 failed daily runs.
+- See [daily scrape recovery runbook](docs/daily_scrape_recovery.md) for evidence, source authorization, missing-history recovery, verification and deployment gates.
+- Draft hardening is not deployed and does not restore source access.
 
 ## Completed
 

@@ -72,22 +72,32 @@ class RealtorScraper(Scraper):
             self.SEARCH_GQL_URL,
             headers=DEFAULT_HEADERS,
             data=json.dumps(payload, separators=(',', ':')),
-            proxies=self.proxies
+            proxies=self.proxies,
+            timeout=30,
         )
 
-        if response.status_code == 403:
-            if not self.proxy:
-                raise AuthenticationError(
-                    "Received 403 Forbidden from Realtor.com API.",
-                    response=response
-                )
-            else:
-                raise Exception("Received 403 Forbidden, retrying...")
-
-        return response.json()
+        if response.status_code in (401, 403):
+            raise AuthenticationError(
+                f"Received {response.status_code} authorization failure from Realtor.com API.",
+                response=response,
+            )
+        response.raise_for_status()
+        result = response.json()
+        errors = result.get("errors", []) if isinstance(result, dict) else []
+        for error in errors or []:
+            if not isinstance(error, dict):
+                continue
+            extensions = error.get("extensions") or {}
+            if isinstance(extensions, dict) and str(extensions.get("code", "")).upper() in {
+                "FORBIDDEN", "UNAUTHENTICATED", "UNAUTHORIZED", "ACCESS_DENIED",
+            }:
+                raise AuthenticationError("Source authorization denied in GraphQL response.", response=response)
+        if not isinstance(result, dict) or result.get("errors") or not isinstance(result.get("data"), dict):
+            raise RuntimeError("Invalid or incomplete upstream GraphQL response")
+        return result
 
     @retry(
-        retry=retry_if_exception_type(Exception),
+        retry=retry_if_exception_type(Exception) & retry_if_not_exception_type(AuthenticationError),
         wait=wait_exponential(multiplier=1, min=1, max=4),
         stop=stop_after_attempt(3),
     )
@@ -114,7 +124,7 @@ class RealtorScraper(Scraper):
                 error_msgs = [e.get("message", "") for e in response_json.get("errors", [])]
                 if any("Required parameter is missing" in msg for msg in error_msgs):
                     raise Exception(f"Transient API error: {error_msgs}")
-            return None
+            raise RuntimeError("Location could not be resolved by upstream source")
 
         geo_result = response_json["data"]["search_suggestions"]["geo_results"][0]
         geo = geo_result.get("geo", {})
@@ -205,6 +215,8 @@ class RealtorScraper(Scraper):
             else:
                 return [property_info]
 
+        except AuthenticationError:
+            raise
         except Exception:
             return []
 
@@ -496,7 +508,7 @@ class RealtorScraper(Scraper):
             or response_json["data"][search_key] is None
             or "results" not in response_json["data"][search_key]
         ):
-            return {"total": 0, "properties": []}
+            raise RuntimeError("Missing search results in upstream response")
 
         properties_list = response_json["data"][search_key]["results"]
         total_properties = response_json["data"][search_key]["total"]
@@ -551,7 +563,7 @@ class RealtorScraper(Scraper):
     def search(self):
         location_info = self.handle_location()
         if not location_info:
-            return []
+            raise RuntimeError("Location could not be resolved by upstream source")
 
         location_type = location_info["area_type"]
 

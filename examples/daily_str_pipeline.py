@@ -46,6 +46,7 @@ def parse_args() -> argparse.Namespace:
         "--health-report-output",
         help="Optional path for the ingest step to write incremental health report JSON.",
     )
+    parser.add_argument("--last-success-report", help="Committed last-success report for coverage checks.")
     return parser.parse_args()
 
 
@@ -85,6 +86,8 @@ def main() -> None:
         scrape_cmd.extend(["--lookback-days", str(args.lookback_days)])
         if args.allow_empty_incremental:
             scrape_cmd.append("--allow-empty-incremental")
+    if args.last_success_report and args.mode == "incremental":
+        scrape_cmd.extend(["--last-success-report", args.last_success_report])
     if args.health_report_output:
         scrape_cmd.extend(["--health-report-output", args.health_report_output])
 
@@ -127,6 +130,10 @@ def main() -> None:
         str(args.homes_limit),
     ]
 
+    if args.health_report_output:
+        dash_cmd.extend(["--health-report-input", args.health_report_output])
+    # Daily scoring must not launch a second undocumented scrape.
+    str_cmd.append("--no-live-enrichment")
     try:
         _run_step("ingest", scrape_cmd)
     finally:

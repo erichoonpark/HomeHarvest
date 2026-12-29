@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
+from scrape_reliability import freshness
 
 DEFAULT_INPUT_PATH = Path("examples/zips/coc_scorecard.xlsx")
 DEFAULT_OUTPUT_PATH = Path("examples/zips/coc_dashboard.html")
@@ -657,6 +658,7 @@ def build_dashboard_payload(
         "new_listings_today": new_listings_today,
         "fetched_rows_today": fetched_rows_today,
         "listings_pulled_at": listings_pulled_at,
+        "data_freshness": freshness(health_report, datetime.now(timezone.utc)),
         "full_scrape_completed_at": full_scrape_completed_at,
         "top_properties": top_fit,
         "top_properties_luxury": top_luxury,
@@ -1217,6 +1219,9 @@ def render_dashboard_html(payload: dict[str, Any]) -> str:
       <h1 class="headline">Palm Springs / Bermuda Dunes / Indio STR Review Queue</h1>
       <p class="subline">High-level shortlist for which property to underwrite next.</p>
     </section>
+    <section id="data-freshness" role="alert" style="border:2px solid #a16207;background:#fef3c7;color:#78350f;padding:16px;margin:12px 0">
+      Data freshness unknown. Historical records only; confirm availability and price with an authorized source.
+    </section>
     <section class="kpis">
       <article class="kpi">
         <p class="k">Total Listings</p>
@@ -1234,7 +1239,7 @@ def render_dashboard_html(payload: dict[str, Any]) -> str:
         </details>
       </article>
       <article class="kpi">
-        <p class="k">Today's Listing Update</p>
+        <p class="k">Last Listing Batch</p>
         <p id="new-listings-today" class="v">0</p>
         <p id="listing-update-detail" class="s">Fetched 0 listings, 0 were new.</p>
         <p id="listings-pulled-at" class="s">Last run date: unavailable</p>
@@ -2029,6 +2034,26 @@ function renderConstraintDetail(row, state) {
   `;
 }
 
+function renderFreshness() {
+  const info = payload.data_freshness || {};
+  const coverage = Date.parse(info.covered_through || '');
+  const lastSuccess = Date.parse(info.last_success_at || '');
+  const now = Date.now();
+  const valid = Number.isFinite(coverage) && Number.isFinite(lastSuccess) &&
+    coverage <= lastSuccess && lastSuccess <= now;
+  const stale = !valid || now - coverage > 48 * 60 * 60 * 1000;
+  const banner = document.getElementById('data-freshness');
+  banner.textContent = !valid
+    ? 'Data freshness unknown. Historical records only; confirm availability and price.'
+    : (stale ? 'STALE — Historical listings only. ' : 'Recent for-sale ingestion window. ') +
+      'Verified batch through ' + info.covered_through +
+      '. This is not a live inventory or status verification; confirm availability and price.';
+  if (stale) {
+    document.getElementById('new-listings-today').textContent = '—';
+    document.getElementById('listing-update-detail').textContent = 'No current listing count verified.';
+  }
+}
+
 function init() {
   document.getElementById('total-ingested').textContent = String(payload.total_ingested || 0);
   document.getElementById('full-scrape-at').textContent = formatFullScrapeTimestamp(payload.full_scrape_completed_at);
@@ -2039,6 +2064,8 @@ function init() {
     payload.new_listings_today,
   );
   document.getElementById('listings-pulled-at').textContent = formatPullTimestamp(payload.listings_pulled_at);
+  renderFreshness();
+  setInterval(renderFreshness, 60 * 1000);
   document.getElementById('priority-note').textContent = 'STR-fit listings sorted by post-tax COC (desc), then STR fit score.';
 
   document.getElementById('mortgage-second-home').addEventListener('change', () => {
@@ -2233,9 +2260,7 @@ def main() -> None:
     coc_assumptions = _load_coc_assumptions(args.assumptions_input)
     firebase_config = _load_firebase_config(args.firebase_config_input)
     full_scrape_completed_at: str | None = None
-    input_path = Path(args.input)
-    if input_path.exists():
-        full_scrape_completed_at = datetime.fromtimestamp(input_path.stat().st_mtime).astimezone().isoformat()
+    # File mtime is a build/checkout timestamp, not evidence of source coverage.
     payload = build_dashboard_payload(
         scored_df,
         top_n=args.top_n,

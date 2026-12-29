@@ -19,6 +19,8 @@ from typing import Optional
 
 import pandas as pd
 from homeharvest import scrape_property
+from homeharvest.exceptions import AuthenticationError
+from scrape_reliability import coverage_error, read_report
 
 from str_enrichment import enrich_with_palm_springs_str_neighborhoods
 from str_neighborhood_summary import build_neighborhood_zip_table
@@ -146,6 +148,7 @@ def parse_args() -> argparse.Namespace:
         "--health-report-output",
         help="Optional path to write incremental health report JSON.",
     )
+    parser.add_argument("--last-success-report", help="Committed healthy report; reject gaps or watermark regression.")
     return parser.parse_args()
 
 
@@ -981,7 +984,7 @@ def _build_incremental_health_report(
     window_end: datetime,
     batch_run_at: str,
     allow_empty_incremental: bool,
-    combined_total_rows: int,
+    combined_total_rows: int | None,
     failure_reason: str | None = None,
 ) -> dict[str, object]:
     return {
@@ -993,7 +996,7 @@ def _build_incremental_health_report(
         "batch_run_at": batch_run_at,
         "allow_empty_incremental": bool(allow_empty_incremental),
         "summary": summary,
-        "combined_total_rows": int(combined_total_rows),
+        "combined_total_rows": int(combined_total_rows) if combined_total_rows is not None else None,
         "scope_results": scope_results,
         # Backward-compatible alias for older readers.
         "zip_results": scope_results,
@@ -1056,17 +1059,38 @@ def run_full_mode(args: argparse.Namespace) -> None:
 def run_incremental_mode(args: argparse.Namespace) -> None:
     window_start, window_end = resolve_window_from_args(args)
     ingest_locations = _resolve_ingest_locations(args)
+    previous_path = getattr(args, "last_success_report", None)
+    previous = read_report(previous_path) if previous_path else {}
+    if previous_path:
+        reason = coverage_error(previous, window_start, window_end)
+        if set(ingest_locations) != set(INGEST_SCOPE_LOCATIONS) or len(ingest_locations) != len(INGEST_SCOPE_LOCATIONS):
+            reason = "Daily watermark requires all three configured cities."
+        if not COMBINED_XLSX_PATH.exists() or not COMBINED_CSV_PATH.exists():
+            reason = "Committed baseline data is missing."
+        if reason:
+            _emit_incremental_health_report(
+                _build_incremental_health_report(
+                    summary={}, scope_results=[], window_start=window_start, window_end=window_end,
+                    batch_run_at=datetime.now(ZoneInfo(LA_TIMEZONE)).isoformat(),
+                    allow_empty_incremental=args.allow_empty_incremental, combined_total_rows=previous.get("combined_total_rows"),
+                    failure_reason=reason,
+                ), args.health_report_output,
+            )
+            raise RuntimeError(reason)
 
     frames: list[pd.DataFrame] = []
     scope_results: list[dict[str, object]] = []
     scrape_error_count = 0
     scrape_attempt_count = 0
+    authorization_blocked = False
     for location_query in ingest_locations:
         listing_type_results: list[dict[str, object]] = []
         for listing_type in LISTING_TYPES_INCREMENTAL:
             scrape_attempt_count += 1
             error_message: str | None = None
             try:
+                if authorization_blocked:
+                    raise RuntimeError("Not attempted: earlier source authorization denial")
                 df = get_property_details(
                     location_query,
                     listing_type,
@@ -1078,7 +1102,14 @@ def run_incremental_mode(args: argparse.Namespace) -> None:
                 # Continue other scope/listing-type scrapes so one transient upstream
                 # failure does not abort the entire incremental pipeline.
                 scrape_error_count += 1
-                error_message = f"{type(exc).__name__}: {exc}"
+                if isinstance(exc, AuthenticationError):
+                    authorization_blocked = True
+                    error_message = "AuthenticationError: source authorization denied"
+                elif authorization_blocked:
+                    error_message = "Skipped: earlier authorization denial"
+                else:
+                    # Avoid persisting response bodies, credentials, or provider URLs.
+                    error_message = type(exc).__name__ + ": request failed"
                 print(
                     f"[incremental-scrape-warning] scope={location_query} listing_type={listing_type} "
                     f"failed with {error_message}"
@@ -1104,6 +1135,21 @@ def run_incremental_mode(args: argparse.Namespace) -> None:
         )
 
     fetched_df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    if scrape_error_count or not scrape_attempt_count:
+        reason = (
+            f"Incomplete coverage: {scrape_error_count}/{scrape_attempt_count} scope/listing-type requests failed or were skipped. "
+            f"Window {window_start.isoformat()} -> {window_end.isoformat()}."
+        )
+        report = _build_incremental_health_report(
+            summary={"fetched_rows": len(fetched_df), "new_rows": 0, "status_updated_rows": 0},
+            scope_results=scope_results, window_start=window_start, window_end=window_end,
+            batch_run_at=datetime.now(ZoneInfo(LA_TIMEZONE)).isoformat(),
+            allow_empty_incremental=args.allow_empty_incremental,
+            combined_total_rows=previous.get("combined_total_rows"), failure_reason=reason,
+        )
+        report["authorization_blocked"] = authorization_blocked
+        _emit_incremental_health_report(report, args.health_report_output)
+        raise RuntimeError(reason)
     if not fetched_df.empty:
         fetched_df = enrich_with_palm_springs_str_neighborhoods(
             fetched_df,
@@ -1138,12 +1184,7 @@ def run_incremental_mode(args: argparse.Namespace) -> None:
     )
 
     failure_reason = None
-    if scrape_attempt_count > 0 and scrape_error_count == scrape_attempt_count:
-        failure_reason = (
-            "Incremental scrape failed for all scope/listing-type requests "
-            f"for window {window_start.isoformat()} -> {window_end.isoformat()}."
-        )
-    elif summary["deduped_rows"] == 0 and not args.allow_empty_incremental:
+    if summary["deduped_rows"] == 0 and not args.allow_empty_incremental:
         failure_reason = (
             "Incremental scrape fetched zero usable listings "
             f"for window {window_start.isoformat()} -> {window_end.isoformat()}."
@@ -1156,19 +1197,20 @@ def run_incremental_mode(args: argparse.Namespace) -> None:
         window_end=window_end,
         batch_run_at=batch_run_at,
         allow_empty_incremental=args.allow_empty_incremental,
-        combined_total_rows=len(combined_df),
+        combined_total_rows=len(existing_df) if failure_reason else len(combined_df),
         failure_reason=failure_reason,
     )
-    _emit_incremental_health_report(report, args.health_report_output)
-
     if failure_reason:
+        report["authorization_blocked"] = authorization_blocked
+        _emit_incremental_health_report(report, args.health_report_output)
         scope_rollup = ", ".join(f"{item['scope']}={item['fetched_rows']}" for item in scope_results)
         raise RuntimeError(f"{failure_reason} Scope totals: {scope_rollup}")
 
-    combined_df = normalize_combined_export_columns(combined_df)
-
-    combined_df.to_csv(COMBINED_CSV_PATH, index=False)
-    combined_df.to_excel(COMBINED_XLSX_PATH, index=False)
+    if not deduped_batch.empty or not (COMBINED_CSV_PATH.exists() and COMBINED_XLSX_PATH.exists()):
+        combined_df = normalize_combined_export_columns(combined_df)
+        combined_df.to_csv(COMBINED_CSV_PATH, index=False)
+        combined_df.to_excel(COMBINED_XLSX_PATH, index=False)
+    _emit_incremental_health_report(report, args.health_report_output)
 
     print(
         f"Incremental window: {window_start.isoformat()} -> {window_end.isoformat()}\n"
